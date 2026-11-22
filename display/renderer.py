@@ -246,6 +246,13 @@ class Renderer:
 
         while not glfw.window_should_close(self.window) and self._should_run:
             glfw.poll_events()
+
+            # A minimized window has a 0x0 framebuffer: there's nothing to draw into, and the sizes below would
+            # divide by zero. Sleep until something happens (e.g. the window is restored) instead of spinning.
+            if 0 in self.framebuffer_size:
+                glfw.wait_events()
+                continue
+
             self.gui.begin_frame()
             self.ctx.clear(*CLEAR_COLOR, depth=1.0)
 

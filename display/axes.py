@@ -50,6 +50,9 @@ class AxesGizmo:
         """ Draws the axes, rotated by the camera's ``rotation`` (world frame -> view frame), on top of whatever
         has been drawn so far, ignoring the depth buffer. """
 
+        if 0 in framebuffer_size:
+            return  # A minimized window, nothing to draw into (and the layout below would divide by zero).
+
         rotation = rotation * CALC_TO_DISPLAY
 
         # ImGui (and GUI_SCALE) measure in window points, which differ from framebuffer pixels on high DPI screens.

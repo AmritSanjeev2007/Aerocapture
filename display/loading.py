@@ -89,6 +89,8 @@ def load_textures(window: Any, context: moderngl.Context, gui: Gui, jobs: list[T
 
     def draw_frame() -> None:
         width, height = glfw.get_framebuffer_size(window)
+        if width == 0 or height == 0:
+            return  # Minimized: skip drawing, but keep loading.
         context.viewport = (0, 0, width, height)
         context.clear(*CLEAR_COLOR, depth=1.0)
         screen.draw(shown_progress, (width, height))
