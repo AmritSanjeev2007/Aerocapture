@@ -8,7 +8,10 @@ precision, but hundreds of times faster, as Python makes several calls per time 
 The library is compiled automatically the first time it's needed, or when a ``.cpp`` / ``.hpp`` file is newer
 than it. To compile it by hand, run ``py -m calc.native``. On Windows it uses Visual Studio's C++ compiler (MSVC)
 if it's installed, otherwise g++ (e.g. MSYS2's). The library is unloaded only when Python exits, so close the
-program before rebuilding. """
+program before rebuilding.
+
+With ``use_python_only()`` (``main.py --python-only``), nothing is compiled or loaded: every function here calls its
+pure Python version in ``calc/reference.py`` instead. """
 
 import ctypes
 import os
@@ -165,6 +168,21 @@ def _load() -> ctypes.CDLL:
     return library
 
 
+_python_only = False
+""" Whether to use the pure Python calculations (``calc/reference.py``) instead of the C++. """
+
+
+def use_python_only(enabled: bool = True) -> None:
+    """ Makes every calculation here run in pure Python (``calc/reference.py``), so no C++ compiler is needed.
+    The results are the same, but much slower. """
+    global _python_only
+    _python_only = enabled
+
+
+def is_python_only() -> bool:
+    return _python_only
+
+
 _library: ctypes.CDLL | None = None
 _library_lock = threading.Lock()
 
@@ -232,6 +250,10 @@ def trajectory(initial_position, initial_velocity, time_step: float, max_time: f
     recording every ``time_step`` (s) while the spacecraft is above Titan's surface and the time is at most
     ``max_time`` (s), up to ``max_points`` states. See ``calc_trajectory`` in ``calc/trajectory.cpp``. """
 
+    if _python_only:
+        from calc import reference
+        return reference.trajectory(initial_position, initial_velocity, time_step, max_time, max_points)
+
     # There can't be more points than time steps, so don't reserve more memory than that.
     max_points = max(min(int(max_points), int(max_time / time_step) + 2), 0)
 
@@ -259,6 +281,10 @@ def apoapsis_radius(initial_position, speed: float, pitch: float, yaw: float, ti
     """ The apoapsis distance (from Titan's centre, in m) after the first atmospheric pass, or ``None`` if it misses
     the atmosphere, crashes or escapes. Like ``Apoapsis.apoapsis_radius``. """
 
+    if _python_only:
+        from calc import reference
+        return reference.apoapsis_radius(initial_position, speed, pitch, yaw, time_step, max_time)
+
     radius = _get_library().calc_apoapsis_radius(ctypes.byref(_physics), _pointer(_vector(initial_position)), speed,
                                            pitch, yaw, time_step, max_time)
     return None if np.isnan(radius) else float(radius)
@@ -284,6 +310,11 @@ def optimal_angle(desired_altitude_m: float, initial_position, speed: float, fix
     ``desired_altitude_m`` above Titan's surface, with the other angle held at ``fixed_angle``, by the secant
     method from the guesses ``angle_0`` and ``angle_1`` (all in rad). Like ``Apoapsis.solve``, and raises the same
     errors. """
+
+    if _python_only:
+        from calc import reference
+        return reference.optimal_angle(desired_altitude_m, initial_position, speed, fixed_angle, solve_for_pitch,
+                                       angle_0, angle_1, tolerance_m, max_iterations, time_step, max_time)
 
     result = ctypes.c_double(0.0)
     status = _get_library().calc_optimal_angle(
@@ -323,6 +354,10 @@ def circular_burn(initial_position, initial_velocity, time_step: float, max_time
     ``time_step`` (s) for at most ``max_time`` (s). ``None`` if there's no such apoapsis (it misses the atmosphere,
     crashes, escapes or takes too long). Like ``CircularBurn``, see ``calc_circular_burn`` in
     ``calc/circular_burn.cpp``. """
+
+    if _python_only:
+        from calc import reference
+        return reference.circular_burn(initial_position, initial_velocity, time_step, max_time)
 
     apoapsis = np.zeros(7, dtype=np.float64)
     delta_v = np.zeros(3, dtype=np.float64)

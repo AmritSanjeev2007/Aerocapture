@@ -1,7 +1,9 @@
 # pyright: standard
 
-""" The main entry point into the program. """
+""" The main entry point into the program. Run ``py main.py --python-only`` to do the calculations in pure Python
+instead of C++ (slower, but no C++ compiler is needed). """
 
+import argparse
 import threading
 
 from calc.constants import TITAN_RADIUS_KM
@@ -264,6 +266,17 @@ class MissionPanel:
 
 
 if __name__ == "__main__":
+
+    parser = argparse.ArgumentParser(description="Aerocapture of a spacecraft at Titan.")
+    parser.add_argument(
+        "--python-only", action="store_true",
+        help="do the calculations in pure Python instead of C++ (much slower, but no C++ compiler is needed)",
+    )
+    args = parser.parse_args()
+
+    if args.python_only:
+        native.use_python_only()
+        print("Python only mode: the calculations run in pure Python, so they take longer.")
 
     renderer = Renderer()
     panel = MissionPanel(renderer)

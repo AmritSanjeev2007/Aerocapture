@@ -54,6 +54,14 @@ python main.py
 
 A loading screen is shown for a few seconds while the textures are decoded, then the scene appears.
 
+To run without the C++ (for example on a PC with no C++ compiler), add `--python-only`:
+
+```bash
+python main.py --python-only
+```
+
+The calculations then run in pure Python (`calc/reference.py`, which uses the classes in `trajectory.py`, `optimal_angle.py` and `circular_burn.py`). The results are the same, bit for bit, but slower: the optimization takes about a second rather than milliseconds, and a trajectory that never hits Titan can take tens of seconds to draw. The standalone .exe accepts the same flag (`Aerocapture.exe --python-only`).
+
 ### Controls
 
 The camera uses the same controls as Blender's viewport:
@@ -146,6 +154,7 @@ The result is `dist/Aerocapture.exe` (about 230 MB). It runs on any Windows PC w
   + `trajectory.py` / `trajectory.cpp`: the equations of motion and the Runge-Kutta integration (the shared C++ physics is in `trajectory.hpp`).
   + `optimal_angle.py` / `optimal_angle.cpp`: the secant method for the pitch or yaw giving the desired apoapsis.
   + `native.py`: compiles and loads the C++, and wraps it for Python.
+  + `reference.py`: the same functions as `native.py` in pure Python, used with `--python-only`.
   + `atmosphere.py` and `titan_height_density.csv`: the atmospheric density model of Titan.
   + `constants.py`: the physical constants.
 + `shaders/`: the GLSL shaders.
