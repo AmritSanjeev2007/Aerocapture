@@ -1,285 +1,242 @@
 # pyright: standard
 
-""" The main entry point into the program. Run ``py main.py --python-only`` to do the calculations in pure Python
-instead of C++ (slower, but no C++ compiler is needed). """
+""" The main entry point into the program: the window and the control panel.
+
+    calc/mission.py    every calculation the app needs (trajectory, outcome, burn, optimization)
+    display/scene.py   the 3D scene, made of Ursina entities
+    display/constants.py
+
+Hold the right mouse button to orbit, the middle one to pan, and scroll to zoom. Home recentres on Titan.
+
+The calculations are compiled by Numba the first time they run (about ten seconds), and the compiled code is cached,
+so later starts are quick. """
 
 import argparse
+import os
+import sys
 import threading
+import time
+from pathlib import Path
 
-from calc.constants import TITAN_RADIUS_KM
-from calc import native
-from calc.circular_burn import calculate_trajectory_with_burn, impulse
-from calc.optimal_angle import calculate_optimal_angle
-from calc.trajectory import Trajectory
-from display.constants import GUI_SCALE, TRAJECTORY_MAX_POINTS
-from display.renderer import Renderer
+START = time.perf_counter()
 
-from imgui_bundle import imgui
-from pyglm import glm
+if getattr(sys, "frozen", False):
+    # Packaged into an .exe (see Aerocapture.spec): cache Numba's compiled code where the user can write.
+    os.environ.setdefault("NUMBA_CACHE_DIR", str(Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Aerocapture" / "numba"))
 
-import numpy as np
+from panda3d.core import Filename, loadPrcFileData
+loadPrcFileData("", "driver-generate-mipmaps 1")  # Let the GPU make the mipmaps of the large maps.
+from ursina import Button, Entity, InputField, Quad, Slider, Text, Ursina, camera, color
+
+from calc import mission
+from display.constants import CITATIONS_PATH, INITIAL_WINDOW_SIZE, UI_REFERENCE_HEIGHT
+from display.scene import Scene
+
+parser = argparse.ArgumentParser(description="Aerocapture of a spacecraft at Titan.")
+parser.add_argument("--screenshot", type=Path, help="save a screenshot here once started, then quit")
+args = parser.parse_args()
+
+app = Ursina(title="Titan Aerocapture", size=INITIAL_WINDOW_SIZE, development_mode=False, vsync=True)
+state = dict(mission.INITIAL_STATE, position_km=list(mission.INITIAL_STATE["position_km"]))
+
+# ---- The control panel ------------------------------------------------------------------------------------------
+
+# Ursina's UI camera shows one unit per window height, so the UI would grow with the window. ``keep_ui_size`` widens
+# that camera's view instead, so one unit is always UI_REFERENCE_HEIGHT pixels. (Scaling the widgets' parent doesn't
+# work: Ursina's buttons resize their labels in absolute units when hovered.) The widgets sit under two anchors,
+# pinned to the top right and bottom left corners.
+panel, corner = Entity(parent=camera.ui), Entity(parent=camera.ui)
+scene = Scene(corner)
+LEFT, TOP, ROW = -0.6, -0.04, 0.034  # relative to the top right corner
 
 
-INITIAL_POSITION = glm.dvec3(-12_000_000, 2_000_000, 0.0)
-""" The initial position of the spacecraft. Refer to trajectory.py for more info on the coordinate system used. """
-INITIAL_SPEED = 6_500
-""" The initial speed of the spacecraft in m/s. """
-INITIAL_PITCH_DEG = 4.88
-INITIAL_YAW_DEG = 0.0
-""" The initial angles of the spacecraft's velocity in degrees. Refer to trajectory.py for their definitions. """
-DESIRED_APOAPSIS_ALTITUDE_KM = 9_000.0
-""" The default apoapsis altitude (above Titan's surface) that the optimization aims for, in km. """
-MAX_TIME = 100 * 86_400
-""" The simulation stops at impact, or after this long (in s) in case the spacecraft never comes down. """
-TIME_STEP = 10.0
-""" The interval between each iteration. One can imagine this as the "resolution" of the simulation. """
-SECOND_GUESS_OFFSET_DEG = 0.0125
-""" The secant method needs two initial guesses: the free angle's current value, and this much more. """
-
-ERROR_COLOR = imgui.ImVec4(1.0, 0.45, 0.45, 1.0)
+def label(text, row, x=0.0, scale=0.85):
+    return Text(text, parent=panel, position=(LEFT + x, TOP - row * ROW), origin=(-0.5, 0), scale=scale)
 
 
-class MissionPanel:
-    """ The "Trajectory" window: the spacecraft's initial position, speed, pitch and yaw, and the optimization of
-    the pitch or the yaw (whichever isn't locked) for a desired apoapsis. """
+def button(text, row, on_click=lambda: None):
+    return Button(text, parent=panel, scale=(0.3, 0.03), position=(LEFT + 0.15, TOP - row * ROW), text_size=0.85,
+                  color=color.gray, highlight_color=color.light_gray, highlight_scale=1, pressed_scale=1,
+                  on_click=on_click)
 
-    def __init__(self, renderer: Renderer) -> None:
 
-        self.renderer = renderer
+def checkbox(text, row, value, on_change, x=0.0):
+    """ A small box, filled blue when ticked. ``box.set(value)`` changes it without calling ``on_change``. """
+    box = Button(parent=panel, model=Quad(radius=0.25), scale=0.02, position=(LEFT + x + 0.012, TOP - row * ROW),
+                 highlight_scale=1, pressed_scale=1)
+    box.set = lambda on: (setattr(box, "value", on), setattr(box, "color", color.azure if on else color.gray))
+    box.on_click = lambda: (box.set(not box.value), on_change(box.value))
+    box.set(value)
+    label(text, row, x + 0.035)
+    return box
 
-        self.position_km = [INITIAL_POSITION.x / 1000, INITIAL_POSITION.y / 1000, INITIAL_POSITION.z / 1000]
-        self.speed = float(INITIAL_SPEED)
-        self.pitch_deg = INITIAL_PITCH_DEG
-        self.yaw_deg = INITIAL_YAW_DEG
-        self.pitch_locked = False
-        self.yaw_locked = True
-        """ At most one angle is locked. The locked one is held constant while the other is optimized. """
-        self.desired_altitude_km = DESIRED_APOAPSIS_ALTITUDE_KM
-        self.circularize = False
-        """ Whether to burn at the apoapsis after the atmospheric pass to make the orbit circular. """
-        self.burn_description = ""
 
-        self.outcome = ""
-        self.first_pass = ""
-        self.optimization_status = ""
-        self.optimization_failed = False
+def number(text, row, key, x=0.17, width=0.2, index=None):
+    """ A text field for ``state[key]`` (or ``state[key][index]``), applied when Enter is pressed. """
+    value = state[key] if index is None else state[key][index]
+    field = InputField(default_value=f"{value:g}", parent=panel, scale=(width, 0.028),
+                       position=(LEFT + x + width / 2, TOP - row * ROW), character_limit=14)
+    field.text_field.scale *= 0.7  # Its monospace font (needed for the cursor) is larger than the labels'.
+    field.limit_content_to = "0123456789.-"
+    field.submit_on = ["enter"]
 
-        # The optimization runs on a background thread so the window stays responsive (it's fast in C++, but can
-        # take longer for other initial states). Its result is applied on this (the OpenGL) thread, as drawing
-        # the new trajectory uploads it to the GPU.
-        self._optimizer: threading.Thread | None = None
-        self._optimized_angle_deg: float | None = None
-
-        self.simulate()
-
-    @property
-    def initial_position(self) -> glm.dvec3:
-        """ The initial position in m. """
-        return glm.dvec3(*self.position_km) * 1000.0
-
-    @property
-    def is_optimizing(self) -> bool:
-        return self._optimizer is not None and self._optimizer.is_alive()
-
-    def simulate(self) -> None:
-        """ Calculates and shows the trajectory for the current initial state, and describes its outcome. """
-
-        pitch, yaw = np.radians(self.pitch_deg), np.radians(self.yaw_deg)
-
-        # The trajectory is calculated in C++ (calc/trajectory.cpp), and its arrays are passed on to be drawn.
-        trajectory = Trajectory(self.initial_position, self.speed, pitch, yaw)
-        if self.circularize:
-            # The burn changes the trajectory after the apoapsis (C++, see calc/circular_burn.cpp).
-            states, burn = calculate_trajectory_with_burn(trajectory, TIME_STEP, MAX_TIME, TRAJECTORY_MAX_POINTS)
-        else:
-            states, burn = trajectory.calculate_trajectory(TIME_STEP, MAX_TIME, TRAJECTORY_MAX_POINTS), None
-        self.renderer.set_trajectory(states)
-        self.renderer.set_burn(burn)
-        self.burn_description = "" if not self.circularize else self.describe_burn(burn)
-
-        end_time = float(states.times[-1]) if len(states) else 0.0
-        if states.impact_position is not None and states.impact_time is not None:
-            # In km, in the same frame as the initial position above.
-            x, y, z = states.impact_position / 1000
-            self.outcome = f"Impact after {states.impact_time:,.0f} s at ({x:,.1f}, {y:,.1f}, {z:,.1f}) km"
-        elif end_time + TIME_STEP > MAX_TIME:
-            self.outcome = f"No impact within {MAX_TIME / 86_400:g} days"
-        else:
-            self.outcome = f"Cut off after {len(states):,} points ({end_time:,.0f} s)"
-
-        # The apoapsis right after the first atmospheric pass, which is what the optimization targets (C++, see
-        # calc/optimal_angle.cpp).
-        radius = native.apoapsis_radius(self.initial_position, self.speed, pitch, yaw)
-        self.first_pass = (
-            "No capture: it misses the atmosphere, crashes or escapes" if radius is None
-            else f"Apoapsis after the first pass: {(radius / 1000) - TITAN_RADIUS_KM:,.1f} km"
-        )
-
-    @staticmethod
-    def describe_burn(burn: native.ApoapsisBurn | None) -> str:
-        """ The circularising burn's time, place and thrust direction, for the window. """
-
-        if burn is None:
-            return "No apoapsis to burn at: it misses the atmosphere, crashes or escapes"
-
-        altitude_km = np.linalg.norm(burn.position) / 1000 - TITAN_RADIUS_KM
-        dv = burn.delta_v
-        x, y, z = dv / np.linalg.norm(dv)
-        return (
-            f"Burn after {burn.time:,.0f} s at {altitude_km:,.1f} km altitude\n"
-            f"Delta v: {np.linalg.norm(dv):,.2f} m/s = ({dv[0]:,.2f}, {dv[1]:,.2f}, {dv[2]:,.2f}) m/s\n"
-            f"Thrust direction: ({x:.4f}, {y:.4f}, {z:.4f})\n"
-            f"Impulse: {np.linalg.norm(impulse(burn)):,.0f} N s (impulsive burn)"
-        )
-
-    def _optimize(self, desired_altitude_m: float, initial_position: glm.dvec3, speed: float, pitch: float,
-                  yaw: float, solve_for_pitch: bool) -> None:
-        """ Runs on the background thread. """
-
-        free = pitch if solve_for_pitch else yaw
-        guesses = (free, free + np.radians(SECOND_GUESS_OFFSET_DEG))
-        fixed = {"yaw": yaw} if solve_for_pitch else {"pitch": pitch}
-
+    def submit():
         try:
-            angles = calculate_optimal_angle(desired_altitude_m, initial_position, speed, guesses, **fixed)
-        except (ValueError, ArithmeticError) as error:
-            # The secant method needs the current angle to give a captured orbit, which only happens in a narrow
-            # range (the second guess is moved towards it until it does too).
-            self.optimization_status = f"{error}\nMove the free angle until the outcome shows an apoapsis, then retry."
-            self.optimization_failed = True
+            new = float(field.text)
+        except ValueError:
             return
-
-        self._optimized_angle_deg = float(np.degrees(angles.x if solve_for_pitch else angles.y))
-
-    def start_optimization(self) -> None:
-        """ Finds the free angle giving the desired apoapsis, on a background thread. """
-
-        solve_for_pitch = self.yaw_locked
-        self.optimization_status = f"Optimizing the {'pitch' if solve_for_pitch else 'yaw'}..."
-        self.optimization_failed = False
-        self._optimized_angle_deg = None
-
-        self._optimizer = threading.Thread(
-            target=self._optimize,
-            args=(self.desired_altitude_km * 1000, self.initial_position, self.speed,
-                  np.radians(self.pitch_deg), np.radians(self.yaw_deg), solve_for_pitch),
-            daemon=True,
-        )
-        self._optimizer.start()
-
-    def _apply_optimization(self) -> None:
-        """ Applies a finished optimization's result, if there is one. """
-
-        if self._optimizer is None or self._optimizer.is_alive():
-            return
-
-        self._optimizer = None
-        if self._optimized_angle_deg is None:
-            return
-
-        name = "pitch" if self.yaw_locked else "yaw"
-        if self.yaw_locked:
-            self.pitch_deg = self._optimized_angle_deg
+        if index is None:
+            state[key] = new
         else:
-            self.yaw_deg = self._optimized_angle_deg
+            state[key][index] = new
+        if key != "apoapsis_km":
+            simulate()
 
-        self.optimization_status = f"Optimal {name}: {self._optimized_angle_deg:.6f} deg"
-        self.simulate()
-
-    def draw(self) -> None:
-        """ Creates the window's widgets. Called every frame, through the renderer's ``gui`` callback. """
-
-        self._apply_optimization()
-
-        # The top left corner, out of the way of the Display panel in the top right.
-        margin = 12 * GUI_SCALE
-        imgui.set_next_window_pos((margin, margin), imgui.Cond_.first_use_ever)
-        imgui.begin("Trajectory", None, imgui.WindowFlags_.always_auto_resize)
-
-        # Recalculating takes a moment, so it only happens once a value is let go (or typed in with ctrl + click).
-        changed = False
-        imgui.begin_disabled(self.is_optimizing)
-
-        imgui.separator_text("Initial state")
-
-        _, self.position_km = imgui.drag_float3("Position (km)", self.position_km, 10.0, format="%.1f")
-        changed |= imgui.is_item_deactivated_after_edit()
-
-        _, self.speed = imgui.drag_float("Speed (m/s)", self.speed, 1.0, 0.0, 100_000.0, "%.1f")
-        changed |= imgui.is_item_deactivated_after_edit()
-
-        _, self.pitch_deg = imgui.drag_float("Pitch (deg)", self.pitch_deg, 0.001, -90.0, 90.0, "%.4f")
-        changed |= imgui.is_item_deactivated_after_edit()
-        imgui.same_line()
-        clicked, self.pitch_locked = imgui.checkbox("Lock##pitch", self.pitch_locked)
-        if clicked and self.pitch_locked:
-            self.yaw_locked = False  # Only one angle can be locked.
-
-        _, self.yaw_deg = imgui.drag_float("Yaw (deg)", self.yaw_deg, 0.001, -180.0, 180.0, "%.4f")
-        changed |= imgui.is_item_deactivated_after_edit()
-        imgui.same_line()
-        clicked, self.yaw_locked = imgui.checkbox("Lock##yaw", self.yaw_locked)
-        if clicked and self.yaw_locked:
-            self.pitch_locked = False
-
-        imgui.separator_text("Optimization")
-
-        _, self.desired_altitude_km = imgui.drag_float(
-            "Apoapsis altitude (km)", self.desired_altitude_km, 10.0, 0.0, 1_000_000.0, "%.1f"
-        )
-        changed |= imgui.is_item_deactivated_after_edit()
-
-        imgui.begin_disabled(not (self.pitch_locked or self.yaw_locked))
-        if imgui.button("Optimize"):
-            self.start_optimization()
-        imgui.end_disabled()
-
-        if not (self.pitch_locked or self.yaw_locked):
-            imgui.same_line()
-            imgui.text_disabled("Lock the pitch or the yaw first")
-
-        imgui.end_disabled()
-
-        if self.optimization_status:
-            if self.optimization_failed:
-                imgui.text_colored(ERROR_COLOR, self.optimization_status)
-            else:
-                imgui.text(self.optimization_status)
-
-        # The burn changes the trajectory after the apoapsis, so it's only done when ticked.
-        imgui.separator_text("Burn")
-        imgui.begin_disabled(self.is_optimizing)
-        clicked, self.circularize = imgui.checkbox("Circularise at the apoapsis", self.circularize)
-        changed |= clicked
-        imgui.end_disabled()
-
-        imgui.separator_text("Outcome")
-        imgui.text(self.first_pass)
-        imgui.text(self.outcome)
-        if self.burn_description:
-            imgui.text(self.burn_description)
-
-        imgui.end()
-
-        if changed:
-            self.simulate()
+    field.on_submit = submit
+    if text:
+        label(text, row)
+    return field
 
 
-if __name__ == "__main__":
+def shower(*entities):
+    return lambda on: [setattr(entity, "enabled", on) for entity in entities]
 
-    parser = argparse.ArgumentParser(description="Aerocapture of a spacecraft at Titan.")
-    parser.add_argument(
-        "--python-only", action="store_true",
-        help="do the calculations in pure Python instead of C++ (much slower, but no C++ compiler is needed)",
-    )
-    args = parser.parse_args()
 
-    if args.python_only:
-        native.use_python_only()
-        print("Python only mode: the calculations run in pure Python, so they take longer.")
+Entity(parent=panel, model="quad", color=color.black66, z=1, origin=(-0.5, 0.5), position=(LEFT - 0.02, TOP + 0.03),
+       scale=(0.62, 28.7 * ROW))  # A backdrop, so the panel stays readable over the planets.
+label("Display", 0, scale=1.05)
+checkbox("Saturn", 1, True, shower(scene.saturn))
+checkbox("Starfield", 2, True, shower(scene.sky))
+checkbox("Trajectory", 3, True, shower(scene.trajectory, scene.burn))
+checkbox("Axes", 4, True, shower(scene.axes, *scene.axis_labels))
+checkbox("Citations", 5, True, lambda on: setattr(citations, "enabled", on))
+# Not given a ``scale``: Ursina's Slider then can't be clicked or dragged (its colliders stop being hit).
+star_slider = Slider(0, 4, default=1, dynamic=True, text="Stars", parent=panel, x=LEFT + 0.075, y=TOP - 6.2 * ROW,
+                     on_value_changed=lambda: setattr(scene.sky, "color", color.Color(*[star_slider.value] * 3, 1)))
+star_slider.bg.color = color.gray
+star_slider.label.scale = 0.85  # the same size as the other labels
+altitude_text, fps_text = label("", 7.3), label("", 8.3)
+button("Recentre on Titan", 9.5, scene.recentre)
 
-    renderer = Renderer()
-    panel = MissionPanel(renderer)
+label("Trajectory", 11, scale=1.05)
+label("Position (km)", 12)
+for i in range(3):
+    number("", 13, "position_km", x=i * 0.19, width=0.18, index=i)
+number("Speed (m/s)", 14, "speed")
+drag_field = number("Drag coeff. C_D", 15, "drag_coefficient")
+lift_field = number("Lift coeff. C_L", 16, "lift_coefficient")
+pitch_field = number("Pitch (deg)", 17, "pitch")
+yaw_field = number("Yaw (deg)", 18, "yaw")
+lock_pitch = checkbox("Lock", 17, state["lock_pitch"], lambda on: lock("pitch", on), x=0.4)
+lock_yaw = checkbox("Lock", 18, state["lock_yaw"], lambda on: lock("yaw", on), x=0.4)
+number("Apoapsis (km)", 19, "apoapsis_km")
+optimise_button = button("Optimize", 20.2)
+checkbox("Circularise at the apoapsis", 21.4, state["circularise"], lambda on: (state.update(circularise=on), simulate()))
+status_text = Text("", parent=panel, position=(LEFT, TOP - 22.3 * ROW), origin=(-0.5, 0.5), scale=0.75)
+outcome_text = Text("", parent=panel, position=(LEFT, TOP - 23.7 * ROW), origin=(-0.5, 0.5), scale=0.75)
+citations = Text("\n".join(line.strip() for line in CITATIONS_PATH.read_text(encoding="utf-8").splitlines()
+                           if line.strip() and not line.startswith("Retrieved from")),
+                 parent=corner, position=(0.01, 0.06), origin=(-0.5, 0), scale=0.7)
 
-    renderer.render(gui=lambda _: panel.draw())
-    renderer.destroy()
+
+def lock(which, on):
+    """ Only one angle is locked: it's held constant while the other is optimized. """
+    state[f"lock_{which}"] = on
+    other = "yaw" if which == "pitch" else "pitch"
+    if on and state[f"lock_{other}"]:
+        (lock_yaw if other == "yaw" else lock_pitch).set(False)
+        state[f"lock_{other}"] = False
+
+
+def keep_ui_size():
+    width, height = app.win.getXSize(), app.win.getYSize()
+    half_width, half_height = width / UI_REFERENCE_HEIGHT / 2, height / UI_REFERENCE_HEIGHT / 2
+    camera.ui_lens.set_film_size(2 * half_width * camera.ui.scale_x, 2 * half_height * camera.ui.scale_y)
+    panel.position, corner.position = (half_width, half_height), (-half_width, -half_height)
+
+
+# ---- The calculations -------------------------------------------------------------------------------------------
+
+def simulate():
+    """ Calculates and shows the trajectory for the current initial state, and describes its outcome. """
+    path, burn, description = mission.simulate(state)
+    scene.set_trajectory(path.positions, path.times)
+    scene.set_burn(burn)
+    outcome_text.text = description
+
+
+optimiser = {"thread": None, "result": None}
+
+
+def start_optimisation():
+    """ Finds the free angle giving the desired apoapsis on a background thread, so the window stays responsive.
+    The result is applied in ``update``. """
+    if not (state["lock_pitch"] or state["lock_yaw"]):
+        status_text.text = "Lock the pitch or the yaw first"
+        return
+    if optimiser["thread"] is not None:
+        return
+    status_text.text = f"Optimizing the {'pitch' if state['lock_yaw'] else 'yaw'}..."
+    snapshot = dict(state, position_km=list(state["position_km"]))
+
+    def work():
+        try:
+            optimiser["result"] = mission.optimise(snapshot)
+        except (ValueError, ArithmeticError) as error:
+            # The secant method needs the current angle to give a captured orbit, which only happens in a narrow range.
+            optimiser["result"] = f"{error}\nMove the free angle until the outcome shows an apoapsis, then retry."
+
+    optimiser["thread"] = threading.Thread(target=work, daemon=True)
+    optimiser["thread"].start()
+
+
+def apply_optimisation():
+    if optimiser["thread"] is None or optimiser["thread"].is_alive():
+        return
+    result, optimiser["thread"], optimiser["result"] = optimiser["result"], None, None
+    if isinstance(result, str):
+        status_text.text = result
+        return
+    name, angle = result
+    state[name] = angle
+    (pitch_field if name == "pitch" else yaw_field).text = f"{angle:.6f}"
+    status_text.text = f"Optimal {name}: {angle:.6f} deg"
+    simulate()
+
+
+optimise_button.on_click = start_optimisation
+
+# ---- Keyboard and per-frame updates ------------------------------------------------------------------------------
+
+def input(key):
+    """ Home recentres on Titan and Escape quits. """
+    if key == "home":
+        scene.recentre()
+    elif key == "escape":
+        app.userExit()
+
+
+def update():
+    keep_ui_size()
+    apply_optimisation()
+    scene.update()
+    altitude_text.text = f"Camera altitude: {scene.camera_altitude_km:,.0f} km"
+    fps_text.text = f"{1 / max(time.perf_counter() - update.last, 1e-6):.0f} FPS"
+    update.last = time.perf_counter()
+
+
+update.last = time.perf_counter()
+simulate()
+
+
+def first_frame(task):
+    print(f"Started in {time.perf_counter() - START:.1f} s")
+    if args.screenshot:
+        app.win.saveScreenshot(Filename.fromOsSpecific(str(args.screenshot.resolve())))
+        print(f"Saved {args.screenshot}")
+        app.userExit()
+    return task.done
+
+
+app.taskMgr.doMethodLater(3.0 if args.screenshot else 0.0, first_frame, "first frame")
+app.run()

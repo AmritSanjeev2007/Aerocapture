@@ -1,66 +1,101 @@
 # pyright: standard
 
-""" The module responsible for calculating the initial pitch and yaw to achieve an elliptical orbit with the specified apoapsis.
+""" The module responsible for calculating the initial pitch and yaw to achieve an elliptical orbit with the specified
+apoapsis (see the "Optimal Angle" section of report.typ).
 
-``calculate_optimal_angle`` runs in C++ (``calc/optimal_angle.cpp``). The ``Apoapsis`` class below is the same
-calculation in Python, kept as the readable reference: change both together. """
+The apoapsis after the first atmospheric pass is calculated from the orbital elements at atmospheric exit, using
+conservation of energy and angular momentum, and the free angle is found with the secant method. Only the
+atmospheric pass is integrated (compiled with Numba, see ``calc/trajectory.py``); the secant method is plain Python.
+All quantities are in SI units (m, m/s, s, rad). """
 
+import math
+
+import numpy as np
+from numba import njit
 from pyglm import glm
-from typing import Literal, TypeAlias
+from typing import Literal
 
-from calc import native
-from calc.atmosphere import Atmosphere
-from calc.constants import GRAVITATIONAL_CONSTANT, TITAN_MASS_KG, TITAN_RADIUS_M
-from calc.trajectory import RungeKuttaRecord, Trajectory
+from calc.constants import (
+    GRAVITATIONAL_CONSTANT, SPACECRAFT_DRAG_COEFFICIENT, SPACECRAFT_LIFT_COEFFICIENT, TITAN_MASS_KG, TITAN_RADIUS_M,
+)
+from calc.trajectory import ATMOSPHERE_RADIUS_M, initial_velocity, is_inside_titan, length, runge_kutta
 
-
-double: TypeAlias = glm.double
-
-GUESSES_NOT_CAPTURED = native.GUESSES_NOT_CAPTURED
-
-
-def _pitch_solver(desired_altitude_m: double, initial_pos: glm.dvec3, speed: double, yaw: double,
-                  guesses: tuple[double, double]) -> double:
-    """ Solves for the pitch angle that gives the trajectory with the desired apoapsis, with the ``yaw`` fixed. """
-    return native.optimal_angle(desired_altitude_m, initial_pos, speed, yaw, True, *guesses)
-
-def _yaw_solver(desired_altitude_m: double, initial_pos: glm.dvec3, speed: double, pitch: double,
-                guesses: tuple[double, double]) -> double:
-    """ Solves for the yaw angle that gives the trajectory with the desired apoapsis, with the ``pitch`` fixed. """
-    return native.optimal_angle(desired_altitude_m, initial_pos, speed, pitch, False, *guesses)
+GUESSES_NOT_CAPTURED = (
+    "The first guess, and a second guess near it, must give a captured orbit (no miss, crash or escape)."
+)
 
 
-def calculate_optimal_angle(desired_altitude_m: double, initial_pos: glm.dvec3, speed: double,
-                            guesses: tuple[double, double], pitch: double | None = None,
-                            yaw: double | None = None) -> glm.dvec2:
-    """ Finds the initial (pitch, yaw) giving an apoapsis ``desired_altitude_m`` above Titan's surface after the
-        first atmospheric pass. Exactly one of ``pitch`` and ``yaw`` is given and held constant, and the other is
-        solved for with the secant method, starting from the two ``guesses`` (in rad) for it. Runs in C++, and
-        raises the same errors as ``Apoapsis.solve``. """
+@njit(cache=True)
+def radius_from_state(position, velocity) -> float:
+    """ Calculates the apoapsis distance (from Titan's centre) of the orbit through ``position`` with ``velocity``,
+        when only gravity acts. Returns NaN if the orbit isn't closed (it escapes). """
 
-    if pitch is None:
-        assert yaw is not None, "If the pitch is empty, the yaw MUST be given."
-        return glm.dvec2(_pitch_solver(desired_altitude_m, initial_pos, speed, yaw, guesses), yaw)
+    gm = GRAVITATIONAL_CONSTANT * TITAN_MASS_KG
 
-    if yaw is None:
-        return glm.dvec2(pitch, _yaw_solver(desired_altitude_m, initial_pos, speed, pitch, guesses))
+    # The specific (per unit mass) energy and angular momentum, which are both conserved after exit.
+    energy = 0.5 * (velocity[0] * velocity[0] + velocity[1] * velocity[1] + velocity[2] * velocity[2]) - gm / length(position)
+    angular_momentum = length(np.array([position[1] * velocity[2] - position[2] * velocity[1],
+                                        position[2] * velocity[0] - position[0] * velocity[2],
+                                        position[0] * velocity[1] - position[1] * velocity[0]]))
 
-    raise ValueError("Only one of the pitch and yaw can be given, as the other is solved for.")
+    if energy >= 0:
+        return math.nan
+
+    # energy * r_a^2 + GM * r_a - h^2 / 2 = 0. As the energy is negative, the larger root takes the minus sign.
+    discriminant = max(gm * gm + 2 * energy * angular_momentum * angular_momentum, 0.0)
+    return (-gm - math.sqrt(discriminant)) / (2 * energy)
+
+
+@njit(cache=True)
+def apoapsis_radius_after_pass(initial_position, initial_velocity, time_step, max_time, drag_coefficient,
+                               lift_coefficient) -> float:
+    """ Simulates the first atmospheric pass and returns the apoapsis distance of the orbit just after the
+        spacecraft leaves the atmosphere. Returns NaN if it misses the atmosphere, crashes into the surface, escapes
+        or is still inside after ``max_time``. """
+
+    position, velocity, time = initial_position.copy(), initial_velocity.copy(), 0.0
+    atmosphere_radius_squared = ATMOSPHERE_RADIUS_M * ATMOSPHERE_RADIUS_M
+    has_entered = False
+
+    while True:
+        if is_inside_titan(position) or time > max_time:
+            return math.nan  # Crashed, or never came out.
+
+        distance_squared = position[0] * position[0] + position[1] * position[1] + position[2] * position[2]
+        if distance_squared < atmosphere_radius_squared:
+            has_entered = True
+        elif has_entered:
+            return radius_from_state(position, velocity)
+        elif position[0] * velocity[0] + position[1] * velocity[1] + position[2] * velocity[2] > 0:
+            # Moving away from Titan without having entered: the closest approach missed the atmosphere.
+            return math.nan
+
+        position, velocity, time = runge_kutta(position, velocity, time, time_step, drag_coefficient, lift_coefficient)
+
+
+def apoapsis_radius(initial_pos, speed: float, pitch: float, yaw: float, time_step: float = 1.0,
+                    max_time: float = 86_400.0, drag_coefficient: float = SPACECRAFT_DRAG_COEFFICIENT,
+                    lift_coefficient: float = SPACECRAFT_LIFT_COEFFICIENT) -> float | None:
+    """ The apoapsis distance (from Titan's centre, in m) after the first atmospheric pass, or ``None`` if it misses
+        the atmosphere, crashes or escapes. """
+    radius = apoapsis_radius_after_pass(np.array(tuple(initial_pos), dtype=np.float64),
+                                        initial_velocity(speed, pitch, yaw), float(time_step), float(max_time),
+                                        float(drag_coefficient), float(lift_coefficient))
+    return None if math.isnan(radius) else float(radius)
 
 
 class Apoapsis:
-    """ Implements the "Optimal Angle" section of report.typ: finds the initial pitch or yaw (with the other held
-        constant) for which the orbit after the first atmospheric pass has the desired apoapsis. The apoapsis is
-        calculated from the orbital elements at atmospheric exit, using conservation of energy and angular
-        momentum, and the free angle is found with the secant method. All quantities are in SI units
-        (m, m/s, s, rad). """
+    """ Finds the initial pitch or yaw (with the other held constant) for which the orbit after the first
+        atmospheric pass has the desired apoapsis, with the secant method. """
 
     _MAX_STEP_HALVINGS = 20
     """ How many times a secant step is halved back towards the last good guess when it lands on a trajectory
         with no apoapsis (it misses the atmosphere, crashes or escapes). """
 
-    def __init__(self, desired_altitude_m: float, initial_pos: glm.dvec3, speed: float, pitch: float | None = None,
-                 yaw: float | None = None, time_step: float = 1.0, max_time: float = 86_400.0) -> None:
+    def __init__(self, desired_altitude_m: float, initial_pos, speed: float, pitch: float | None = None,
+                 yaw: float | None = None, time_step: float = 1.0, max_time: float = 86_400.0,
+                 drag_coefficient: float = SPACECRAFT_DRAG_COEFFICIENT,
+                 lift_coefficient: float = SPACECRAFT_LIFT_COEFFICIENT) -> None:
         """ Exactly one of ``pitch`` and ``yaw`` is given: that angle is held constant and the other is free. """
 
         if (pitch is None) == (yaw is None):
@@ -71,88 +106,35 @@ class Apoapsis:
         self.free_angle: Literal["pitch", "yaw"] = "pitch" if pitch is None else "yaw"
         """ Which angle is solved for. Every ``angle`` argument below is a value of this angle. """
 
-        self.desired_altitude_m = desired_altitude_m
-        """ The desired apoapsis altitude H, above Titan's surface. """
         self.desired_radius_m = TITAN_RADIUS_M + desired_altitude_m
         """ The desired apoapsis distance from Titan's centre, R + H (this is what the apoapsis is compared to). """
 
-        self.initial_pos = glm.dvec3(initial_pos)
+        self.initial_pos = initial_pos
         self.speed = speed
         self.time_step = time_step
         self.max_time = max_time
         """ The longest a single atmospheric pass is simulated for, as a safety net. """
-
-        # The density data stops at its highest altitude (and is 0 above it), so that is where the atmosphere ends.
-        self.atmosphere_radius_m = TITAN_RADIUS_M + float(Atmosphere().densities[-1, 0])
-        """ The distance from Titan's centre to the top of the atmosphere. """
+        self.drag_coefficient = drag_coefficient
+        self.lift_coefficient = lift_coefficient
 
     def angles(self, angle: float) -> tuple[float, float]:
         """ The initial (pitch, yaw) for a value of the free ``angle``. """
         assert self.fixed_angle is not None
         return (angle, self.fixed_angle) if self.free_angle == "pitch" else (self.fixed_angle, angle)
 
-    @staticmethod
-    def radius_from_state(position: glm.dvec3, velocity: glm.dvec3) -> float | None:
-        """ Calculates the apoapsis distance (from Titan's centre) of the orbit through ``position`` with
-            ``velocity``, when only gravity acts. Returns ``None`` if the orbit isn't closed (it escapes). """
-
-        gm = GRAVITATIONAL_CONSTANT * TITAN_MASS_KG
-
-        # The specific (per unit mass) energy and angular momentum, which are both conserved after exit.
-        energy = 0.5 * glm.dot(velocity, velocity) - gm / glm.length(position)
-        angular_momentum = glm.length(glm.cross(position, velocity))
-
-        if energy >= 0:
-            return None
-
-        # energy * r_a^2 + GM * r_a - h^2 / 2 = 0. As the energy is negative, the larger root takes the minus sign.
-        discriminant = max(gm**2 + 2 * energy * angular_momentum**2, 0.0)
-        return (-gm - discriminant**0.5) / (2 * energy)
-
-    def exit_state(self, angle: float) -> RungeKuttaRecord | None:
-        """ Simulates the first atmospheric pass for an initial free ``angle`` and returns the state just after the
-            spacecraft leaves the atmosphere. Returns ``None`` if it misses the atmosphere, crashes into the surface
-            or is still inside after ``max_time``. """
-
-        trajectory = Trajectory(self.initial_pos, self.speed, *self.angles(angle))
-        records = trajectory.calculate_discrete_trajectory(
-            self.time_step,
-            lambda record: glm.length(record.position) > TITAN_RADIUS_M and record.time <= self.max_time)
-
-        has_entered = False
-
-        for record in records:
-            distance = glm.length(record.position)
-
-            if distance < self.atmosphere_radius_m:
-                has_entered = True
-            elif has_entered:
-                return record
-            elif glm.dot(record.position, record.velocity) > 0:
-                # Moving away from Titan without having entered: the closest approach missed the atmosphere.
-                return None
-
-        return None
-
-    def apoapsis_radius(self, angle: float) -> float | None:
-        """ The apoapsis distance (from Titan's centre) after the first atmospheric pass, for an initial free
-            ``angle``. Returns ``None`` if there is no apoapsis (see ``exit_state`` and ``radius_from_state``). """
-
-        record = self.exit_state(angle)
-        return None if record is None else Apoapsis.radius_from_state(record.position, record.velocity)
-
     def f(self, angle: float) -> float | None:
         """ The difference between the desired and achieved apoapses for an initial free ``angle``, whose root the
             secant method finds. Returns ``None`` if there is no apoapsis. """
 
-        radius = self.apoapsis_radius(angle)
+        radius = apoapsis_radius(self.initial_pos, self.speed, *self.angles(angle), self.time_step, self.max_time,
+                                 self.drag_coefficient, self.lift_coefficient)
         return None if radius is None else self.desired_radius_m - radius
 
     def solve(self, angle_0: float, angle_1: float, tolerance_m: float = 1.0, max_iterations: int = 50) -> float:
         """ Finds the free angle giving the desired apoapsis with the secant method, starting from the two guesses
             ``angle_0`` and ``angle_1``. The first guess must give a captured orbit, and the second is moved
-            towards the first until it does too. Stops once the apoapsis is within
-            ``tolerance_m`` of the desired one. """
+            towards the first until it does too. Stops once the apoapsis is within ``tolerance_m`` of the desired
+            one. """
 
         f_0 = self.f(angle_0)
         if f_0 is None:
@@ -192,31 +174,34 @@ class Apoapsis:
         raise ArithmeticError(f"The secant method didn't converge within {max_iterations} iterations.")
 
 
-# Test code (run using "py -m calc.optimal_angle"): the C++ and the Python reference must agree.
+def calculate_optimal_angle(desired_altitude_m: float, initial_pos, speed: float, guesses: tuple[float, float],
+                            pitch: float | None = None, yaw: float | None = None,
+                            drag_coefficient: float = SPACECRAFT_DRAG_COEFFICIENT,
+                            lift_coefficient: float = SPACECRAFT_LIFT_COEFFICIENT) -> glm.dvec2:
+    """ Finds the initial (pitch, yaw) giving an apoapsis ``desired_altitude_m`` above Titan's surface after the
+        first atmospheric pass. Exactly one of ``pitch`` and ``yaw`` is given and held constant, and the other is
+        solved for with the secant method, starting from the two ``guesses`` (in rad) for it. """
+
+    angle = Apoapsis(desired_altitude_m, initial_pos, speed, pitch=pitch, yaw=yaw, drag_coefficient=drag_coefficient,
+                     lift_coefficient=lift_coefficient).solve(*guesses)
+    return glm.dvec2(angle, yaw) if pitch is None else glm.dvec2(pitch, angle)
+
+
+# Test code (run using "py -m calc.optimal_angle"). Both should find a pitch of 4.884167 deg and a yaw of 10.833173 deg.
 if __name__ == "__main__":
 
-    import numpy as np
     import time
 
-    initial_pos = glm.dvec3(-12_000_000, 2_000_000, 0.0)
+    initial_pos = (-12_000_000.0, 2_000_000.0, 0.0)
 
     for name, kwargs, guesses in (("pitch", {"yaw": 0.0}, (4.875, 4.8875)), ("yaw", {"pitch": 0.0}, (10.825, 10.83))):
         guesses = (np.radians(guesses[0]), np.radians(guesses[1]))
 
         start = time.perf_counter()
         angles = calculate_optimal_angle(9_000_000, initial_pos, 6_500, guesses, **kwargs)
-        cpp_time = time.perf_counter() - start
-        pitch, yaw = angles.x, angles.y
+        elapsed = time.perf_counter() - start
 
-        apoapsis = Apoapsis(9_000_000, initial_pos, 6_500, **kwargs)
-        start = time.perf_counter()
-        python_angle = apoapsis.solve(*guesses)
-        python_time = time.perf_counter() - start
-
-        cpp_angle = pitch if name == "pitch" else yaw
-        radius = native.apoapsis_radius(initial_pos, 6_500, pitch, yaw)
-
-        print(f"Solving for the {name}: pitch = {np.degrees(pitch):.6f} deg, yaw = {np.degrees(yaw):.6f} deg, "
-              f"apoapsis altitude = {(radius or 0.0) - TITAN_RADIUS_M:,.1f} m")
-        print(f"    C++ {cpp_time * 1000:.1f} ms, Python {python_time * 1000:.1f} ms, "
-              f"same angle: {cpp_angle == python_angle} (difference {np.degrees(cpp_angle - python_angle):.2e} deg)")
+        radius = apoapsis_radius(initial_pos, 6_500, angles.x, angles.y)
+        print(f"Solving for the {name}: pitch = {np.degrees(angles.x):.6f} deg, yaw = {np.degrees(angles.y):.6f} deg, "
+              f"apoapsis altitude = {(radius or 0.0) - TITAN_RADIUS_M:,.1f} m ({elapsed * 1000:.1f} ms, including "
+              f"compiling on the first run)")

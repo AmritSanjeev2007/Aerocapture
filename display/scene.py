@@ -1,122 +1,128 @@
 # pyright: standard
 
-""" The ray-traced scene of Titan, Saturn and the starfield.
+""" The 3D scene, made of ordinary Ursina entities: Titan, Saturn and its rings, the starfield, the Sun, the
+trajectory, the circularising burn's arrow and the axes gizmo.
 
-The scene is drawn the same way as a ray-traced globe: a single quad covers the whole screen and the fragment
-shader casts a ray through every pixel, intersecting it analytically with Titan, Saturn (an oblate spheroid with
-procedural rings) and finally the starfield and the Sun. Every texture is an equirectangular map which is looked up from the
-point that was hit.
+The Sun, Titan and Saturn never move, so all their lighting (and the shadows Saturn and its rings cast on each
+other) is baked into their maps (``assets/``), and every entity is drawn unlit. Titan and Saturn are spheres, as
+in the calculations. Their meshes are assets too: ``body.bam`` (a unit sphere) and ``saturn_rings.bam``.
 
-World frame (units are km):
+Ursina's world frame is left-handed, like the calculations' frame (see ``CALC_TO_DISPLAY``), so it *is* the
+calculations' frame (in km): the trajectory is drawn as it's calculated. The maps were baked, and the meshes made,
+in the display frame below, and the meshes were then mirrored into Ursina's frame by ``CALC_TO_DISPLAY``.
+
+Display frame (units are km):
     + Titan sits at the origin.
     + ``+y`` is the north pole of both Titan and Saturn (Titan orbits almost exactly in Saturn's equatorial plane).
     + Saturn lies in the ``x-z`` plane, ``TITAN_ORBIT_RADIUS_KM`` away from Titan.
-    + Titan is tidally locked, so the centre of its map (longitude 0) always faces Saturn.
+    + Titan is tidally locked, so the centre of its map (longitude 0) always faces Saturn. """
 
-The shader also writes the depth of whatever it hits into the depth buffer, so anything drawn afterwards with the
-regular rasterizer (e.g. the spacecraft's trajectory) is correctly hidden behind Titan or Saturn. """
+import numpy as np
+from panda3d.core import TransparencyAttrib
+from ursina import EditorCamera, Entity, Mesh, Text, Texture, Vec3, camera, clamp, color, load_model, scene
 
-import math
-import moderngl
+from .constants import *
 
-from pyglm import glm
-
-from .camera import Camera
-from .constants import (
-    FIELD_OF_VIEW_DEG, SATURN_HAZE_SCALE_HEIGHT_KM, SATURN_RING_HAZE_THICKNESS_KM,
-    SATURN_DIRECTION, SATURN_EQUATORIAL_RADIUS_KM, SATURN_POLAR_RADIUS_KM, SATURN_POLE_DEC_DEG,
-    SATURN_POLE_RA_DEG, SUN_DISTANCE_KM, SUN_RADIUS_KM, SCREEN_FRAGMENT_SHADER_PATH, SCREEN_VERTEX_SHADER_PATH,
-    SUN_DIRECTION, TITAN_HAZE_SCALE_HEIGHT_KM, TITAN_ORBIT_RADIUS_KM, TITAN_RADIUS_KM,
-)
-from .shaders import create_fullscreen_quad, create_shader_program, set_uniform
+SATURN_POSITION = SATURN_DIRECTION * TITAN_ORBIT_RADIUS_KM
 
 
-def _sky_rotation() -> glm.mat3:
-    """ Returns the rotation from the world frame to the J2000 equatorial frame of the starmap, which maps the
-    world's ``+y`` axis onto Saturn's north pole. """
+def _texture(path) -> Texture:
+    return Texture(path, filtering="mipmap")
 
-    ra = math.radians(SATURN_POLE_RA_DEG)
-    dec = math.radians(SATURN_POLE_DEC_DEG)
-    pole = glm.vec3(math.cos(dec) * math.cos(ra), math.cos(dec) * math.sin(ra), math.sin(dec))
-    node = glm.normalize(glm.cross(glm.vec3(0, 0, 1), pole))
 
-    return glm.mat3(node, pole, glm.cross(node, pole))
+def _model(name: str):
+    return load_model(name, folder=ASSETS_PATH)  # Panda3D makes a new copy each time.
+
+
+def _lines(entity: Entity, points: np.ndarray, colors: np.ndarray) -> None:
+    """ Replaces the ``entity``'s model by one line through the ``points`` (km), with an RGB colour per point. """
+    entity.model = None if len(points) < 2 else Mesh(
+        vertices=points.tolist(), colors=np.c_[colors, np.ones(len(points))].tolist(), mode="line",
+        thickness=TRAJECTORY_WIDTH)
 
 
 class Scene:
-    """ Owns the textures and the shader program of the scene and draws it. Saturn and the starfield are only
-    drawn when their textures are given (see ``loading.load_textures``). """
+    def __init__(self, ui_corner: Entity) -> None:
+        """ The axes gizmo is placed relative to ``ui_corner``, the bottom left corner of the UI. """
+        # The starfield and the Sun follow the camera and are drawn first, behind everything else.
+        self.sky = Entity(model=_model("body"), texture=_texture(STARMAP_TEXTURE_PATH), scale=SKY_RADIUS_KM,
+                          double_sided=True)
+        sun = Entity(parent=self.sky, model="quad", texture=_texture(SUN_TEXTURE_PATH), double_sided=True,
+                     position=tuple(CALC_TO_DISPLAY @ SUN_DIRECTION * 0.9), scale=0.9 * SUN_GLARE_WIDTH)
+        sun.look_at(self.sky)  # Faces the camera, which is always at the sky's centre.
+        for i, entity in enumerate((self.sky, sun)):
+            entity.setBin("background", i)
+            entity.setDepthWrite(False)
 
-    def __init__(self, context: moderngl.Context, titan_texture: moderngl.Texture,
-                 saturn_texture: moderngl.Texture | None = None, sky_texture: moderngl.Texture | None = None) -> None:
+        # Turned by 90 degrees so the centre of Titan's map faces Saturn (along +z).
+        self.titan = Entity(model=_model("body"), texture=_texture(TITAN_TEXTURE_PATH), scale=TITAN_RADIUS_KM,
+                            rotation_y=90, double_sided=True)
+        self.saturn = Entity(position=tuple(CALC_TO_DISPLAY @ SATURN_POSITION))
+        Entity(parent=self.saturn, model=_model("body"), texture=_texture(SATURN_TEXTURE_PATH),
+               scale=SATURN_RADIUS_KM, double_sided=True)
+        rings = Entity(parent=self.saturn, model=_model("saturn_rings"), texture=_texture(RINGS_TEXTURE_PATH),
+                       double_sided=True)
+        rings.setTransparency(TransparencyAttrib.M_alpha)
 
-        self.has_saturn = saturn_texture is not None
-        """ Whether Saturn's texture was loaded, so that it can be shown. """
-        self.has_skybox = sky_texture is not None
-        """ Whether the starfield's texture was loaded, so that it can be shown. """
-        self.show_saturn = self.has_saturn
-        self.show_skybox = self.has_skybox
-        self.sun_direction = SUN_DIRECTION
-        """ The direction from the scene towards the Sun. """
-        self.titan_position = glm.vec3(0.0)
-        self.saturn_position = SATURN_DIRECTION * TITAN_ORBIT_RADIUS_KM
-        self.sky_exposure = 1.0
+        self.trajectory, self.burn = Entity(), Entity()
 
-        self._program = create_shader_program(
-            context=context,
-            vert_shader_path=SCREEN_VERTEX_SHADER_PATH,
-            frag_shader_path=SCREEN_FRAGMENT_SHADER_PATH,
-        )
+        # The gizmo shows the calculations' (i.e. the world's) axes, turned like the camera sees them.
+        self.axes = Entity(parent=ui_corner, position=AXES_GIZMO_POSITION, scale=AXES_GIZMO_LENGTH)
+        self.axis_labels = []
+        for axis, rgb, name in zip(np.eye(3), AXIS_COLORS, "xyz"):
+            axis_color = color.rgb(*rgb)
+            Entity(parent=self.axes, model=Mesh(vertices=[(0, 0, 0), tuple(axis)], mode="line", thickness=3),
+                   color=axis_color)
+            self.axis_labels.append(Text(name, parent=self.axes.parent, origin=(0, 0), color=axis_color, scale=0.8))
 
-        self._vao = create_fullscreen_quad(context, self._program)
+        # Ursina's orbiting camera: hold the right mouse button to orbit, the middle one to pan, and scroll to zoom.
+        # It starts slightly above the ring plane and looks at Titan with Saturn off to the side.
+        camera.clip_plane_far = 2.0 * SKY_RADIUS_KM
+        camera.position = (0, 0, -4.0 * TITAN_RADIUS_KM)
+        self.camera = EditorCamera(rotation=(10, 20, 0), pan_speed=(1, 1))
 
-        program = self._program
-        set_uniform(program, "uTitanRadii", glm.vec3(TITAN_RADIUS_KM))
-        set_uniform(program, "uHazeScaleHeight", TITAN_HAZE_SCALE_HEIGHT_KM)
-        set_uniform(program, "uSaturnRadii", glm.vec3(
-            SATURN_EQUATORIAL_RADIUS_KM, SATURN_POLAR_RADIUS_KM, SATURN_EQUATORIAL_RADIUS_KM
-        ))
-        set_uniform(program, "uSaturnRotation", glm.mat3(1.0))
-        set_uniform(program, "uSaturnHazeScaleHeight", SATURN_HAZE_SCALE_HEIGHT_KM)
-        set_uniform(program, "uRingHazeThickness", SATURN_RING_HAZE_THICKNESS_KM)
-        set_uniform(program, "uSkyRotation", _sky_rotation())
-        set_uniform(program, "uSunAngularRadius", SUN_RADIUS_KM / SUN_DISTANCE_KM)
+    @property
+    def camera_altitude_km(self) -> float:
+        return camera.world_position.length() - TITAN_RADIUS_KM
 
-        # Something valid must stay bound to every sampler, even when Saturn or the starfield wasn't loaded.
-        set_uniform(program, "uTitanTexture", 0)
-        set_uniform(program, "uSaturnTexture", 1)
-        set_uniform(program, "uSkyTexture", 2)
-        self._textures = (titan_texture, saturn_texture or titan_texture, sky_texture or titan_texture)
+    def recentre(self) -> None:
+        self.camera.position = (0, 0, 0)
 
-    def _titan_rotation(self) -> glm.mat3:
-        """ Titan is tidally locked, so its body frame's ``+z`` axis (longitude 0) points towards Saturn. """
+    def set_trajectory(self, positions_m: np.ndarray, times: np.ndarray) -> None:
+        """ Draws the line through the (N, 3) ``positions_m`` (calculations' frame), coloured by their ``times``. """
+        stride = max(1, len(times) // TRAJECTORY_MAX_DRAWN_POINTS)
+        positions, times = positions_m[::stride] / 1000.0, times[::stride]
+        progress = ((times - times[0]) / max(times[-1] - times[0], 1e-6) if len(times) else times)[:, None]
+        _lines(self.trajectory, positions, (1 - progress) * TRAJECTORY_START_COLOR + progress * TRAJECTORY_END_COLOR)
 
-        north = glm.vec3(0, 1, 0)
-        towards_saturn = glm.normalize(self.saturn_position - self.titan_position)
-        return glm.mat3(glm.normalize(glm.cross(north, towards_saturn)), north, towards_saturn)
+    def set_burn(self, burn) -> None:
+        """ Draws an arrow along the thrust of a burn (``circular_burn.ApoapsisBurn``) from where it happens, or nothing
+        for ``None``. Its length is fixed (``BURN_ARROW_LENGTH_KM``) so it's visible from afar. """
+        if burn is None:
+            _lines(self.burn, np.zeros((0, 3)), np.zeros((0, 3)))
+            return
+        base = np.asarray(burn.position) / 1000.0
+        direction = np.asarray(burn.delta_v) / np.linalg.norm(burn.delta_v)
+        tip = base + BURN_ARROW_LENGTH_KM * direction
+        side = np.cross(direction, [0.0, 1.0, 0.0])
+        side = side / np.linalg.norm(side) if np.linalg.norm(side) > 1e-6 else np.array([1.0, 0.0, 0.0])
+        up = np.cross(side, direction)
+        head = [tip - 0.2 * BURN_ARROW_LENGTH_KM * direction + 0.07 * BURN_ARROW_LENGTH_KM * offset
+                for offset in (side, -side, up, -up)]
+        points = np.array([base, tip] + [p for corner in head for p in (corner, tip)])  # the head's lines retrace
+        _lines(self.burn, points, np.tile(BURN_ARROW_COLOR, (len(points), 1)))
 
-    def draw(self, camera: Camera, projection: glm.mat4, framebuffer_size: tuple[int, int]) -> None:
-        """ Draws Titan, Saturn and the starfield into the current framebuffer, including its depth. """
+    def update(self) -> None:
+        """ Called every frame. """
+        self.sky.position = camera.world_position
+        camera.perspective_lens.setMinFov(FIELD_OF_VIEW_DEG)  # Ursina's fov is the horizontal one.
+        # The near plane is pushed out as far as it can go, so the depth buffer can still tell Saturn from its rings.
+        to_saturn = np.linalg.norm(np.subtract(camera.world_position, CALC_TO_DISPLAY @ SATURN_POSITION))
+        camera.clip_plane_near = max(10.0, 0.5 * min(self.camera_altitude_km, to_saturn - RINGS_OUTER_RADIUS_KM))
+        self.camera.target_z = clamp(self.camera.target_z, -2.0 * TITAN_ORBIT_RADIUS_KM, -(TITAN_RADIUS_KM + 20.0))
 
-        program = self._program
-        view = camera.view_matrix
-
-        set_uniform(program, "uResolution", framebuffer_size)
-        set_uniform(program, "uInvViewRotProj", glm.inverse(projection * glm.mat4(glm.mat3(view))))
-        set_uniform(program, "uViewProj", projection * view)
-        set_uniform(program, "uCameraPos", camera.position)
-        set_uniform(program, "uSunDir", glm.normalize(self.sun_direction))
-
-        set_uniform(program, "uPixelAngle", math.radians(FIELD_OF_VIEW_DEG) / max(framebuffer_size[1], 1))
-
-        set_uniform(program, "uTitanCenter", self.titan_position)
-        set_uniform(program, "uTitanRotation", self._titan_rotation())
-        set_uniform(program, "uShowSaturn", self.show_saturn and self.has_saturn)
-        set_uniform(program, "uSaturnCenter", self.saturn_position)
-        set_uniform(program, "uShowSky", self.show_skybox and self.has_skybox)
-        set_uniform(program, "uSkyExposure", self.sky_exposure)
-
-        for location, texture in enumerate(self._textures):
-            texture.use(location=location)
-
-        self._vao.render(mode=moderngl.TRIANGLE_STRIP, vertices=4)
+        to_view = camera.getQuat(scene).conjugate()  # world -> camera
+        self.axes.setQuat(to_view)
+        for axis, label in zip(np.eye(3), self.axis_labels):
+            tip = to_view.xform(Vec3(*axis)) * AXES_GIZMO_LENGTH * 1.3
+            label.position = (AXES_GIZMO_POSITION[0] + tip[0], AXES_GIZMO_POSITION[1] + tip[1], -1)

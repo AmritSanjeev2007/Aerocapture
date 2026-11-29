@@ -1,3 +1,7 @@
-assets/saturn.png filter=lfs diff=lfs merge=lfs -text
-assets/titan.png filter=lfs diff=lfs merge=lfs -text
-assets/starmap.exr filter=lfs diff=lfs merge=lfs -text
+assets/saturn_lit.png filter=lfs diff=lfs merge=lfs -text
+assets/saturn_rings.png filter=lfs diff=lfs merge=lfs -text
+assets/titan_lit.jpg filter=lfs diff=lfs merge=lfs -text
+assets/starmap.jpg filter=lfs diff=lfs merge=lfs -text
+assets/body.bam filter=lfs diff=lfs merge=lfs -text
+assets/saturn_rings.bam filter=lfs diff=lfs merge=lfs -text
+assets/sun_glare.png filter=lfs diff=lfs merge=lfs -text

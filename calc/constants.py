@@ -13,7 +13,9 @@ SPACECRAFT_MASS_KG = 2_000
 SPACECRAFT_CROSSSECTIONAL_AREA = 14
 """ The cross-sectional area of the spacecraft in m^2. """
 SPACECRAFT_DRAG_COEFFICIENT = 1.2
-""" The (measured) drag coefficient for the spacecraft. """
+""" The (measured) drag coefficient for the spacecraft, the default in the app. """
+SPACECRAFT_LIFT_COEFFICIENT = 0.0
+""" The default lift coefficient for the spacecraft (no lift, as in the brief). """
 
 TITAN_RADIUS_KM = 2_574
 """ The radius of Titan in km. """

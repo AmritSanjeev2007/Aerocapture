@@ -6,16 +6,24 @@
 #
 # The result is written to dist/Aerocapture.exe.
 
+from PyInstaller.utils.hooks import collect_all
+
+# Ursina's fonts and models, and Panda3D's graphics plugin (libpandagl) and config, which are loaded at run time.
+# Numba and llvmlite (which compile the calculations) are found by PyInstaller's own hooks.
+ursina_datas, ursina_binaries, ursina_imports = collect_all("ursina")
+panda_datas, panda_binaries, panda_imports = collect_all("panda3d")
+
 a = Analysis(
     ["main.py"],
     pathex=[],
-    binaries=[("calc/native.dll", "calc")],  # The C++ calculations: run "py -m calc.native" first.
-    datas=[("assets", "assets"), ("shaders", "shaders"), ("calc/titan_height_density.csv", "calc")],
-    hiddenimports=[],
+    binaries=ursina_binaries + panda_binaries,
+    datas=[("assets", "assets"), ("calc/titan_height_density.csv", "calc")]
+          + ursina_datas + panda_datas,
+    hiddenimports=ursina_imports + panda_imports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["tkinter"],
+    excludes=["tkinter", "pyvista", "vtk", "matplotlib"],
     noarchive=False,
     optimize=0,
 )
