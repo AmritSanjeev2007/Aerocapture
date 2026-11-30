@@ -108,9 +108,10 @@ The result is `dist/Aerocapture.exe` (about 270 MB). It runs on any Windows PC w
 
 ## Project layout
 
-+ `main.py`: the entry point: the window and the panel.
-+ `display/`: the 3D scene.
++ `main.py`: the entry point: creates the window, the scene and the panel, and connects the panel to the calculations.
++ `display/`: the 3D scene and the panel.
   + `scene.py`: the Ursina entities: Titan, Saturn and its rings, the starfield and the Sun, the trajectory and the burn's arrow, the axes gizmo and the camera.
+  + `gui.py`: the control panel, the camera's altitude and frame rate, and the citations, kept the same size in pixels in any window.
   + `constants.py`: file paths, window and camera settings, and the sizes of the bodies.
 + `calc/`: the calculations.
   + `trajectory.py`: the equations of motion and the Runge-Kutta integration, compiled with Numba.
