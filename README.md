@@ -69,19 +69,19 @@ The panel on the right has the same size in pixels in any window. **Display** to
 
 ### Trajectory
 
-`Trajectory.calculate_trajectory` calculates the spacecraft's trajectory from its initial state and returns it as NumPy arrays (positions, velocities and times, plus whether it impacted). `calc/mission.py` makes every calculation the app needs, and `Scene.set_trajectory` draws the result. The line is coloured by time, from blue to red, and Titan and Saturn hide the parts behind them:
+`calculate_trajectory` (in `calc/trajectory.py`) steps the spacecraft's state forward from its initial state with a `Solver`, either the fixed-step RK4 (`rk4`) or the adaptive RKF45 (`rkf45`), and returns a `Trajectory` of NumPy arrays (positions, velocities and times, plus where it impacted). `calc/mission.py` makes every calculation the app needs, and `Scene.set_trajectory` draws the result. The line is coloured by time, from blue to red, and Titan and Saturn hide the parts behind them:
 
 ```python
-trajectory = Trajectory(initial_position, speed, pitch, yaw)
-states = trajectory.calculate_trajectory(time_step=1.0, max_time=86_400)
-scene.set_trajectory(states.positions, states.times)
+initial = initial_state(initial_position, speed, pitch, yaw)
+trajectory = calculate_trajectory(initial, rk4(time_step=1.0), max_time=86_400)
+scene.set_trajectory(trajectory.positions, trajectory.times)
 ```
 
-The calculation stops when the spacecraft hits Titan or `max_time` is reached. If it hit Titan, `states.impact_position` (m) and `states.impact_time` (s) say where and when it reached the surface, found by bisecting the last time step.
+The calculation stops when the spacecraft hits Titan or `max_time` is reached. If it hit Titan, `trajectory.impact` is the state (position in m, time in s) at which it reached the surface, found by bisecting the last time step.
 
 ### Compiled calculations (Numba)
 
-The physics is written once, in Python: the accelerations, the Runge-Kutta step (`runge_kutta` in `calc/trajectory.py`, which turns the state at step n into the state at step n + 1) and the loops which repeat it. The functions marked `@njit` are compiled to machine code by [Numba](https://numba.pydata.org/) the first time they're called, so a whole trajectory takes milliseconds. They work on NumPy arrays of doubles.
+The physics is written once, in Python: the accelerations, the Runge-Kutta steps (`calc/integrators.py`, which turn the state at step n into the state at step n + 1) and the loops which repeat them (`calc/trajectory.py`). The functions marked `@njit` are compiled to machine code by [Numba](https://numba.pydata.org/) the first time they're called, so a whole trajectory takes milliseconds. They work on NumPy arrays of doubles, grouped into named tuples (`State`, `Spacecraft`, `Solver`), which Numba compiles too.
 
 The compiled code is cached in `calc/__pycache__` (`cache=True`), and recompiled automatically when a function changes. To run the same functions as normal, slow Python, for example to step through them in a debugger, set `NUMBA_DISABLE_JIT=1`:
 
@@ -93,6 +93,12 @@ To check the optimization (it should find a pitch of 4.884167° and a yaw of 10.
 
 ```bash
 python -m calc.optimal_angle
+```
+
+To compare RK4 with RKF45 (the panel's **Compare solvers**):
+
+```bash
+python -m calc.solver_comparison
 ```
 
 ## Building a standalone .exe
@@ -109,16 +115,24 @@ The result is `dist/Aerocapture.exe` (about 270 MB). It runs on any Windows PC w
 ## Project layout
 
 + `main.py`: the entry point: creates the window, the scene and the panel, and connects the panel to the calculations.
-+ `display/`: the 3D scene and the panel.
++ `background_task.py`: runs the slow calculations (Optimize, Compare solvers) on another thread, so the window stays responsive.
++ `display/`: the 3D scene and the panel. It doesn't import anything from `calc/`.
   + `scene.py`: the Ursina entities: Titan, Saturn and its rings, the starfield and the Sun, the trajectory and the burn's arrow, the axes gizmo and the camera.
+  + `titan_haze.py` and `shaders/`: Titan's atmospheric haze.
   + `gui.py`: the control panel, the camera's altitude and frame rate, and the citations, kept the same size in pixels in any window.
   + `constants.py`: file paths, window and camera settings, and the sizes of the bodies.
 + `calc/`: the calculations.
-  + `trajectory.py`: the equations of motion and the Runge-Kutta integration, compiled with Numba.
+  + `physics.py`: the spacecraft's state and the equations of motion (gravity, drag and lift).
+  + `integrators.py`: the RK4 and RKF45 steps, behind one `Solver`.
+  + `trajectory.py`: the loops which fly the spacecraft until something happens (it hits Titan, leaves the atmosphere or reaches the apoapsis), and the bisection which pins down when.
+  + `orbit.py`: the orbit through a state when only gravity acts: its energy, its apoapsis, and the burn which makes it circular.
   + `optimal_angle.py`: the apoapsis after the first atmospheric pass, and the secant method for the pitch or yaw giving the desired apoapsis.
-  + `circular_burn.py`: the burn at the apoapsis which makes the orbit circular.
+  + `circular_burn.py`: the burn at the apoapsis which makes the orbit circular, and the trajectory with it.
+  + `solver_comparison.py`: the tables comparing RK4 with RKF45.
   + `mission.py`: every calculation the app makes, from the panel's state.
+  + `export.py`: saves a trajectory as a CSV file (Export CSV).
   + `atmosphere.py` and `titan_height_density.csv`: the atmospheric density model of Titan.
+  + `vectors.py`: dot and cross products and magnitudes, compiled with Numba.
   + `constants.py`: the physical constants.
 + `assets/`: the meshes, textures and their citations. `body.bam` is the unit sphere used for Titan, Saturn (both drawn as spheres, as in the calculations) and the starfield, and `saturn_rings.bam` is the rings' annulus. Titan's (`titan_lit.jpg`) and Saturn's (`saturn_lit.png`) maps have the sunlight baked in, and Saturn's also has the rings' shadow. The rings are a polar map (`saturn_rings.png`) with Saturn's shadow baked in, the starmap (`starmap.jpg`) is already turned to line up with Saturn's pole, and `sun_glare.png` is the Sun's glare.
 

@@ -17,7 +17,11 @@ a = Analysis(
     ["main.py"],
     pathex=[],
     binaries=ursina_binaries + panda_binaries,
-    datas=[("assets", "assets"), ("calc/titan_height_density.csv", "calc")]
+    datas=[
+        ("assets", "assets"),
+        ("calc/titan_height_density.csv", "calc"),
+        ("display/shaders", "display/shaders"),
+    ]
           + ursina_datas + panda_datas,
     hiddenimports=ursina_imports + panda_imports,
     hookspath=[],

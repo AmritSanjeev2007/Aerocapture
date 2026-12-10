@@ -3,7 +3,6 @@
 """ This module contains all the constants that are shared among all (calculation) source modules. """
 
 from pathlib import Path
-from pyglm import glm
 
 GRAVITATIONAL_CONSTANT = 6.6743e-11
 """ The universal gravitational constant in m^3 kg^-1 s^-2. """

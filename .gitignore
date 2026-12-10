@@ -8,6 +8,11 @@ ME22011_Assignment1_Aerocapture.pdf
 report.typ
 report.pdf
 
+# Don't include the submissions folder
+submission/
+# Don't include the report folder
+typst-report/
+
 # Don't include aerocapture report pdf
 aerocapture.pdf
 # Don't include aerocapture report figures
@@ -19,8 +24,15 @@ build/
 dist/
 
 # Python cache files
+__pycache__/
 calc/__pycache__/
 display/__pycache__/
 
 # The decoded textures, cached by display/textures.py on the first run
 cache/
+
+# Trajectories saved with the panel's Export CSV button
+exports/
+
+# Output of RK4 and RK45 comparison.
+solver_comparison.txt

@@ -1,43 +1,37 @@
-""" The module responsible for calculating the air density of Titan's atmosphere at various heights. """
-
-from numpy.typing import NDArray
-from calc.constants import TITAN_AIR_DENSITY_PATH
+""" The air density of Titan's atmosphere at any altitude, interpolated from ``titan_height_density.csv``. """
 
 import numpy as np
+from numba import njit
 
-class Atmosphere:
-    """ Responsible for loading and accessing the air density data. """
+from calc.constants import TITAN_AIR_DENSITY_PATH
 
-    def __init__(self) -> None:
-        self.densities: NDArray[np.float64] = np.loadtxt(TITAN_AIR_DENSITY_PATH, delimiter=',', dtype=np.float64)
-        assert self.densities.shape[1] == 2, "Could not load air density data correctly."
+_TABLE = np.loadtxt(TITAN_AIR_DENSITY_PATH, delimiter=",", dtype=np.float64)
+assert _TABLE.ndim == 2 and _TABLE.shape[1] == 2, "Could not load Titan's air density data correctly."
 
-    def density(self, h: float | list[float]) -> np.float64 | NDArray[np.float64]:
-        """ Calculates (by interpolation) the air density at any given height (h) or list of 
-            heights and accordingly returns either a single ``float64`` or a 1-D list of 
-            ``float64``s corresponding to each height query. Density data is returned in kg/m^3. Above the
-            highest height in the data, the density is 0 (instead of the last value repeating forever). """
-        return np.interp(h, self.densities[:, 0], self.densities[:, 1], right=0.0)
+ALTITUDES_M = np.ascontiguousarray(_TABLE[:, 0])
+""" The altitudes (m) of the density data, in increasing order. """
+DENSITIES_KG_M3 = np.ascontiguousarray(_TABLE[:, 1])
+""" The air density (kg/m^3) at each of ``ALTITUDES_M``. """
+TOP_ALTITUDE_M = float(ALTITUDES_M[-1])
+""" The top of the atmosphere: the table's last row has zero density, so there's no air from here up. """
 
 
-# Test code (run using "py -m calc.atmosphere")
-if __name__ == '__main__':
-    
-    # Generate a table
-    print('Altitude (m) | Density (kg/m^3)')
+@njit(cache=True)
+def density(altitude: float) -> float:
+    """ The air density (kg/m^3) at an altitude (m), by linear interpolation of the table. Below the table's first
+    altitude it's the first density, and above its last it's the last (zero). (Like ``np.interp``, which is much
+    slower in compiled code.) """
 
-    atmosphere = Atmosphere()
-    
-    # Function accepts single values
-    print(f'{-1:12.1e} | {atmosphere.density(-1).item():.3e}')
-    print(f'{0:12.1e} | {atmosphere.density(0).item():.3e}')
-  
+    if altitude <= ALTITUDES_M[0]: return DENSITIES_KG_M3[0]
+    if altitude >= ALTITUDES_M[-1]: return DENSITIES_KG_M3[-1]
 
-    # Function also accepts multiple values as a list or NumPy array
-    heights: list[float] = [0.1,1,10,100,1e3,1e4,1e5,1e6]
+    above = np.searchsorted(ALTITUDES_M, altitude)  # The first row at or above the altitude.
+    fraction = (altitude - ALTITUDES_M[above - 1]) / (ALTITUDES_M[above] - ALTITUDES_M[above - 1])
+    return DENSITIES_KG_M3[above - 1] + fraction * (DENSITIES_KG_M3[above] - DENSITIES_KG_M3[above - 1])
 
-    from typing import cast  # Just to make pyright happy :)
-    densities = cast(NDArray[np.float64], atmosphere.density(heights))
 
-    for n, height in enumerate(heights):
-        print(f'{height:12.1e} | {densities[n]:.3e}')
+# Test code (run using "py -m calc.atmosphere").
+if __name__ == "__main__":
+    print("Altitude (m) | Density (kg/m^3)")
+    for height in (-1.0, 0.0, 0.1, 1.0, 10.0, 100.0, 1e3, 1e4, 1e5, 1e6, 1e7):
+        print(f"{height:12.1e} | {density(height):.3e}")
